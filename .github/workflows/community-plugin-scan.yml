@@ -1,8 +1,17 @@
-# Community Plugin Security Scan + Auto-Merge
+# Community Plugin Security Scan
 #
 # Runs on every PR that adds or modifies files under plugins/**.
-# If ALL checks pass and trust score >= 70, the PR is automatically merged.
-# PRs that fail any check or score 50-69 are held for human review.
+# validate-plugin checks the manifest, trust score, SBOM and license;
+# vulnerability-scan runs osv-scanner against the plugin's sbom.json and
+# fails on any known advisory. When both pass, review-status writes a job
+# summary saying the plugin needs manual review and merge by a maintainer.
+#
+# Automatic merge is OFF. It returns once CI generates the SBOM from the
+# plugin source itself, rather than trusting the submitted sbom.json and
+# trust-score.json. Until then this workflow merges nothing.
+#
+# Permissions are granted per job; the workflow default is none, and no
+# job holds a write permission.
 #
 # Every value that comes from the pull request (title, author, file paths,
 # manifest and trust-score contents) reaches a script through `env:` and is
@@ -20,9 +29,7 @@ on:
     branches:
       - main
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   # ────────────────────────────────────────────────────────────────
@@ -31,13 +38,20 @@ jobs:
   validate-plugin:
     name: Validate Plugin
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       plugin_dir: ${{ steps.detect.outputs.plugin_dir }}
       trust_score: ${{ steps.trust.outputs.score }}
       plugin_id:   ${{ steps.manifest.outputs.plugin_id }}
       needs_review: ${{ steps.author.outputs.needs_review }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The detect step diffs against origin/<base>, which a shallow
+          # checkout of the PR merge ref does not contain.
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Detect changed plugin directory
         id: detect
@@ -136,7 +150,7 @@ jobs:
             console.log(m.license);
           ")
           APPROVED="MIT Apache-2.0 BSD-2-Clause BSD-3-Clause ISC"
-          if ! echo "$APPROVED" | grep -qw -- "$LICENSE"; then
+          if ! grep -qw -- "$LICENSE" <<< "$APPROVED"; then
             echo "ERROR: License '$LICENSE' is not in approved list: $APPROVED"
             exit 1
           fi
@@ -163,89 +177,91 @@ jobs:
     name: Vulnerability Scan
     needs: validate-plugin
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      OSV_SCANNER_VERSION: v2.7.1
+      # sha256 of osv-scanner_linux_amd64 from the release's osv-scanner_SHA256SUMS
+      OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - name: Scan SBOM for known vulnerabilities
+      - name: Install osv-scanner (pinned, checksum-verified)
+        run: |
+          BIN="$RUNNER_TEMP/osv-scanner"
+          curl -fsSL -o "$BIN" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $BIN" | sha256sum -c -
+          chmod +x "$BIN"
+          "$BIN" --version
+
+      - name: Check every SBOM component is scannable
         env:
           PLUGIN_DIR: ${{ needs.validate-plugin.outputs.plugin_dir }}
         run: |
-          echo "Scanning SBOM: $PLUGIN_DIR/sbom.json"
-          # Extract component names and check against known CVE list
+          # osv-scanner matches CycloneDX components by package URL and
+          # silently skips any without one, so require a purl on each.
           node -e "
             const path = require('path');
             const sbom = JSON.parse(require('fs').readFileSync(path.join(process.env.PLUGIN_DIR, 'sbom.json'), 'utf8'));
-            const components = sbom.components || [];
-            const flagged = [];
-            // Check for obviously dangerous package names (placeholder for real scanner)
-            const blocklist = ['lodash@4.17.20', 'minimist@<1.2.6', 'node-fetch@<2.6.7'];
-            for (const c of components) {
-              const ref = (c.name || '') + '@' + (c.version || '');
-              if (blocklist.some(b => ref.startsWith(b.split('@')[0]))) {
-                console.warn('WARNING: Component may have CVEs:', ref);
-                flagged.push(ref);
-              }
+            const components = Array.isArray(sbom.components) ? sbom.components : [];
+            if (components.length === 0) {
+              console.error('ERROR: sbom.json lists no components');
+              process.exit(1);
             }
-            console.log('Scanned', components.length, 'components,', flagged.length, 'flagged');
-            if (flagged.length > 0) {
-              console.error('Flagged components:', flagged.join(', '));
-              // Non-fatal: log but don't block auto-merge for warnings
+            const missing = components.filter(c => typeof c.purl !== 'string' || !c.purl.startsWith('pkg:'));
+            if (missing.length) {
+              console.error('ERROR: ' + missing.length + ' of ' + components.length + ' SBOM components have no purl:');
+              for (const c of missing) console.error('  ' + JSON.stringify(c.name) + ' ' + JSON.stringify(c.version));
+              process.exit(1);
             }
+            console.log('All ' + components.length + ' SBOM components have a purl');
           "
 
+      - name: Scan SBOM for known vulnerabilities (osv-scanner)
+        env:
+          PLUGIN_DIR: ${{ needs.validate-plugin.outputs.plugin_dir }}
+        run: |
+          # osv-scanner picks its CycloneDX parser from the file name
+          # (bom.json or *.cdx.json), so scan a copy under such a name.
+          # Exit status is non-zero on any known advisory or on an SBOM
+          # it cannot read, which fails this job and blocks the merge job.
+          cp -- "$PLUGIN_DIR/sbom.json" "$RUNNER_TEMP/sbom.cdx.json"
+          "$RUNNER_TEMP/osv-scanner" scan source --lockfile "$RUNNER_TEMP/sbom.cdx.json"
+
   # ────────────────────────────────────────────────────────────────
-  # JOB 3: Auto-merge if all checks pass
+  # JOB 3: Report the result for a maintainer (automatic merge is off)
   # ────────────────────────────────────────────────────────────────
-  auto-merge:
-    name: Auto-Merge
+  # Automatic merge returns once CI generates the SBOM from the plugin
+  # source rather than trusting the submitted sbom.json and
+  # trust-score.json. Until then this job only writes a job summary and
+  # needs no token permissions.
+  review-status:
+    name: Review Status
     needs: [validate-plugin, vulnerability-scan]
     runs-on: ubuntu-latest
-    if: success() && github.event.pull_request.draft == false
-    env:
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      REPO: ${{ github.repository }}
+    if: success()
+    permissions: {}
     steps:
-      - name: Check if needs manual review
-        id: review-check
+      - name: Summarize for maintainer review
         env:
           NEEDS_REVIEW: ${{ needs.validate-plugin.outputs.needs_review }}
-        run: |
-          if [ "$NEEDS_REVIEW" = "true" ]; then
-            echo "PR requires manual review — skipping auto-merge"
-            echo "auto_merge=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "All checks passed — eligible for auto-merge"
-            echo "auto_merge=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Auto-merge PR
-        if: steps.review-check.outputs.auto_merge == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
           PLUGIN_ID: ${{ needs.validate-plugin.outputs.plugin_id }}
-        run: |
-          echo "Merging PR #${PR_NUMBER}: ${PR_TITLE}"
-          gh pr merge "$PR_NUMBER" \
-            --repo "$REPO" \
-            --squash \
-            --subject "feat(community): add ${PLUGIN_ID} [auto-merged]"
-
-      - name: Comment on PR (auto-merged)
-        if: steps.review-check.outputs.auto_merge == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TRUST_SCORE: ${{ needs.validate-plugin.outputs.trust_score }}
         run: |
-          gh pr comment "$PR_NUMBER" \
-            --repo "$REPO" \
-            --body "## ✅ Auto-merged\n\nAll security scans passed and trust score is ${TRUST_SCORE}/100.\n\n> **⚠️ UNAUDITED**: This plugin has passed automated scans but has not been manually reviewed by the DCYFR Security Team."
-
-      - name: Comment on PR (manual review needed)
-        if: steps.review-check.outputs.auto_merge == 'false'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh pr comment "$PR_NUMBER" \
-            --repo "$REPO" \
-            --body "## 🔍 Manual Review Required\n\nThis PR cannot be auto-merged because the plugin_id prefix does not match your GitHub handle. A maintainer will review shortly."
+          {
+            echo "## Automated checks passed: manual review required"
+            echo
+            echo "Plugin \`${PLUGIN_ID}\` passed manifest, license, SBOM and osv-scanner checks."
+            echo "Self-declared trust score: ${TRUST_SCORE}/100."
+            echo
+            if [ "$NEEDS_REVIEW" = "true" ]; then
+              echo "- The \`plugin_id\` prefix does not match the PR author's GitHub handle."
+            fi
+            echo "- Automatic merge is off: a maintainer must review and merge this PR."
+            echo "  It returns once CI builds the SBOM from the plugin source instead of"
+            echo "  trusting the submitted \`sbom.json\` and \`trust-score.json\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Automated checks passed; manual review and merge by a maintainer required."

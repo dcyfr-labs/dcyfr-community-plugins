@@ -20,7 +20,7 @@ human review.
 1. Community members submit a plugin via Pull Request.
 2. CI runs automated security scans (manifest validation, SBOM check, vulnerability scan,
    trust score calculation).
-3. If **all scans pass** and trust score ≥ 70, the PR is **auto-merged**. No human required.
+3. If **all scans pass** and trust score ≥ 70, a maintainer reviews and merges the PR. Automatic merge is off. It returns once CI generates the SBOM from the plugin source rather than trusting the submitted `sbom.json` and `trust-score.json`.
 4. Plugins with trust score 90+ and 100+ downloads are escalated for DCYFR security audit
    and may be promoted to [dcyfr-plugins](https://github.com/dcyfr-labs/dcyfr-plugins).
 
@@ -96,7 +96,7 @@ CIs compute trust scores automatically — your `trust-score.json` is used as a 
 | Code quality | 10% | No obvious anti-patterns, no `eval`, no `exec` |
 | Author reputation | 10% | GitHub account age, prior contributions |
 
-**Minimum to auto-merge: 70.** Scores below 70 require manual DCYFR review.
+**Minimum to pass CI: 70.** Scores below 70 fail the check.
 
 ## Verified Publisher Program
 
