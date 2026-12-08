@@ -66,6 +66,10 @@ Minimum `overall` score to pass auto-merge: **70**.
 Generate with `cyclonedx-node-npm` or use the example template in
 [dcyfr-labs/dcyfr-plugins](https://github.com/dcyfr-labs/dcyfr-plugins).
 
+CI scans the SBOM with [osv-scanner](https://github.com/google/osv-scanner).
+Every component needs a `purl` (package URL), and the scan fails on any
+known advisory for a listed component.
+
 ## Verified Publisher Criteria
 
 See [VERIFIED_PUBLISHERS.md](VERIFIED_PUBLISHERS.md) to apply for a ✅ badge.
