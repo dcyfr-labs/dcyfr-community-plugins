@@ -1,13 +1,17 @@
-# Community Plugin Security Scan + Auto-Merge
+# Community Plugin Security Scan
 #
 # Runs on every PR that adds or modifies files under plugins/**.
-# If ALL checks pass and trust score >= 70, the PR is automatically merged.
-# The merge job depends on the vulnerability-scan job, which runs
-# osv-scanner against the plugin's sbom.json and fails on any known
-# advisory, so nothing merges without a real scan result.
-# PRs that fail any check or score 50-69 are held for human review.
+# validate-plugin checks the manifest, trust score, SBOM and license;
+# vulnerability-scan runs osv-scanner against the plugin's sbom.json and
+# fails on any known advisory. When both pass, review-status writes a job
+# summary saying the plugin needs manual review and merge by a maintainer.
 #
-# Permissions are granted per job; the workflow default is none.
+# Automatic merge is OFF. It returns once CI generates the SBOM from the
+# plugin source itself, rather than trusting the submitted sbom.json and
+# trust-score.json. Until then this workflow merges nothing.
+#
+# Permissions are granted per job; the workflow default is none, and no
+# job holds a write permission.
 #
 # Every value that comes from the pull request (title, author, file paths,
 # manifest and trust-score contents) reaches a script through `env:` and is
@@ -228,61 +232,36 @@ jobs:
           "$RUNNER_TEMP/osv-scanner" scan source --lockfile "$RUNNER_TEMP/sbom.cdx.json"
 
   # ────────────────────────────────────────────────────────────────
-  # JOB 3: Auto-merge if all checks pass
+  # JOB 3: Report the result for a maintainer (automatic merge is off)
   # ────────────────────────────────────────────────────────────────
-  auto-merge:
-    name: Auto-Merge
+  # Automatic merge returns once CI generates the SBOM from the plugin
+  # source rather than trusting the submitted sbom.json and
+  # trust-score.json. Until then this job only writes a job summary and
+  # needs no token permissions.
+  review-status:
+    name: Review Status
     needs: [validate-plugin, vulnerability-scan]
     runs-on: ubuntu-latest
-    if: success() && github.event.pull_request.draft == false
-    permissions:
-      contents: write
-      pull-requests: write
-    env:
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      REPO: ${{ github.repository }}
+    if: success()
+    permissions: {}
     steps:
-      - name: Check if needs manual review
-        id: review-check
+      - name: Summarize for maintainer review
         env:
           NEEDS_REVIEW: ${{ needs.validate-plugin.outputs.needs_review }}
-        run: |
-          if [ "$NEEDS_REVIEW" = "true" ]; then
-            echo "PR requires manual review — skipping auto-merge"
-            echo "auto_merge=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "All checks passed — eligible for auto-merge"
-            echo "auto_merge=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Auto-merge PR
-        if: steps.review-check.outputs.auto_merge == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
           PLUGIN_ID: ${{ needs.validate-plugin.outputs.plugin_id }}
-        run: |
-          echo "Merging PR #${PR_NUMBER}: ${PR_TITLE}"
-          gh pr merge "$PR_NUMBER" \
-            --repo "$REPO" \
-            --squash \
-            --subject "feat(community): add ${PLUGIN_ID} [auto-merged]"
-
-      - name: Comment on PR (auto-merged)
-        if: steps.review-check.outputs.auto_merge == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TRUST_SCORE: ${{ needs.validate-plugin.outputs.trust_score }}
         run: |
-          gh pr comment "$PR_NUMBER" \
-            --repo "$REPO" \
-            --body "## ✅ Auto-merged\n\nAll security scans passed and trust score is ${TRUST_SCORE}/100.\n\n> **⚠️ UNAUDITED**: This plugin has passed automated scans but has not been manually reviewed by the DCYFR Security Team."
-
-      - name: Comment on PR (manual review needed)
-        if: steps.review-check.outputs.auto_merge == 'false'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh pr comment "$PR_NUMBER" \
-            --repo "$REPO" \
-            --body "## 🔍 Manual Review Required\n\nThis PR cannot be auto-merged because the plugin_id prefix does not match your GitHub handle. A maintainer will review shortly."
+          {
+            echo "## Automated checks passed: manual review required"
+            echo
+            echo "Plugin \`${PLUGIN_ID}\` passed manifest, license, SBOM and osv-scanner checks."
+            echo "Self-declared trust score: ${TRUST_SCORE}/100."
+            echo
+            if [ "$NEEDS_REVIEW" = "true" ]; then
+              echo "- The \`plugin_id\` prefix does not match the PR author's GitHub handle."
+            fi
+            echo "- Automatic merge is off: a maintainer must review and merge this PR."
+            echo "  It returns once CI builds the SBOM from the plugin source instead of"
+            echo "  trusting the submitted \`sbom.json\` and \`trust-score.json\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Automated checks passed; manual review and merge by a maintainer required."

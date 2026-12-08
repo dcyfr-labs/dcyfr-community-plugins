@@ -59,7 +59,7 @@ plugins/your-plugin-name/
 }
 ```
 
-Minimum `overall` score to pass auto-merge: **70**.
+Minimum `overall` score to pass CI: **70**.
 
 ### 4. sbom.json (CycloneDX 1.4)
 
@@ -74,9 +74,11 @@ known advisory for a listed component.
 
 See [VERIFIED_PUBLISHERS.md](VERIFIED_PUBLISHERS.md) to apply for a ✅ badge.
 
-## Auto-Merge Policy
+## Merge Policy
 
-PRs are **automatically merged** when:
+> **Automatic merge is off. It returns once CI generates the SBOM from the plugin source rather than trusting the submitted `sbom.json` and `trust-score.json`.** Until then, every PR that passes the checks below is reviewed and merged by a maintainer.
+
+When automatic merge returns, PRs will be **automatically merged** when:
 
 1. All CI checks pass (manifest valid, SBOM present, license approved, trust score ≥ 70)
 2. PR touches only files under `plugins/<your-plugin-name>/`
